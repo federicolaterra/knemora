@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from docx import Document as OpenDocument
@@ -46,6 +46,7 @@ from app.llm import (
 )
 from app.llm.errors import LLMResponseError, LLMTimeoutError
 from app.main import create_app
+from tests.fakes import post_compile
 
 FIXTURES = Path(__file__).parent / "fixtures" / "knowledge"
 
@@ -225,9 +226,7 @@ async def upload_and_compile(
         files={"file": (filename, content, content_type)},
     )
     assert uploaded.status_code == 201, uploaded.text
-    compiled = await client.post(
-        f"/api/v1/document-versions/{uploaded.json()['document_version_id']}/compile"
-    )
+    compiled = await post_compile(client, uploaded.json()["document_version_id"])
     assert compiled.status_code == 200, compiled.text
     return uploaded.json(), compiled.json()
 
@@ -759,9 +758,7 @@ def test_related_sources_build_one_evolving_wiki_with_conflict_provenance(
             graph_response = await client.get("/api/v1/wiki/graph")
             local_graph_response = await client.get("/api/v1/wiki/graph?root=ACME&depth=1")
             lint_response = await client.get("/api/v1/wiki/lint")
-            repeated = await client.post(
-                f"/api/v1/document-versions/{first_upload['document_version_id']}/compile"
-            )
+            repeated = await post_compile(client, first_upload["document_version_id"])
             observed = await client.get(f"/api/v1/knowledge-compilation-jobs/{first['id']}")
 
         assert first["status"] == "COMPLETED"
@@ -983,14 +980,14 @@ def test_compilation_blocks_unrelated_existing_pages_and_builds_explicit_skill_l
             )
             assert uploaded.status_code == 201, uploaded.text
             version_id = uploaded.json()["document_version_id"]
-            rejected = await client.post(f"/api/v1/document-versions/{version_id}/compile")
+            rejected = await post_compile(client, version_id)
             aurora_after_rejection = await client.get("/api/v1/wiki/pages/Project%20Aurora")
             wiki_after_rejection = {
                 path.relative_to(app.state.settings.knowledge_path).as_posix(): path.read_bytes()
                 for path in app.state.settings.knowledge_path.rglob("*")
                 if path.is_file()
             }
-            retried = await client.post(f"/api/v1/document-versions/{version_id}/compile")
+            retried = await post_compile(client, version_id)
             local_graph = await client.get(
                 "/api/v1/wiki/graph",
                 params={"root": "Avery Morgan", "depth": 1},
@@ -1034,6 +1031,40 @@ def test_compilation_blocks_unrelated_existing_pages_and_builds_explicit_skill_l
     asyncio.run(exercise())
 
 
+def test_compiles_requested_together_are_queued_and_all_complete(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        provider = ProposalProvider(acme_proposal(), acme_proposal())
+        app = build_app(tmp_path, provider)
+        sources = (
+            ("acme.md", b"Acme Corporation is headquartered in Valletta and uses Cold Chain."),
+            (
+                "acme-again.md",
+                b"Acme Corporation uses Cold Chain and is headquartered in Valletta.",
+            ),
+        )
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            version_ids = []
+            for name, content in sources:
+                uploaded = await client.post(
+                    "/api/v1/documents", files={"file": (name, content, "text/markdown")}
+                )
+                assert uploaded.status_code == 201, uploaded.text
+                version_ids.append(uploaded.json()["document_version_id"])
+            requested = [
+                await client.post(f"/api/v1/document-versions/{version_id}/compile")
+                for version_id in version_ids
+            ]
+            finished = [await post_compile(client, version_id) for version_id in version_ids]
+
+        assert [response.json()["status"] for response in requested] == ["QUEUED", "QUEUED"]
+        assert [response.json()["status"] for response in finished] == [
+            "COMPLETED",
+            "COMPLETED",
+        ], [response.json()["error"] for response in finished]
+
+    asyncio.run(exercise())
+
+
 def test_reprocess_preserves_source_record_identity_and_forces_a_new_compilation_attempt(
     tmp_path: Path,
 ) -> None:
@@ -1050,7 +1081,7 @@ def test_reprocess_preserves_source_record_identity_and_forces_a_new_compilation
             assert uploaded.status_code == 201, uploaded.text
             body = uploaded.json()
             version_id = uuid.UUID(body["document_version_id"])
-            first = await client.post(f"/api/v1/document-versions/{version_id}/compile")
+            first = await post_compile(client, version_id)
             assert first.status_code == 200, first.text
             assert first.json()["status"] == "COMPLETED"
             wiki_before_reprocess = {
@@ -1072,7 +1103,7 @@ def test_reprocess_preserves_source_record_identity_and_forces_a_new_compilation
                 f"/api/v1/ingestion-jobs/{body['ingestion_job_id']}/reprocess"
             )
             original = await client.get(f"/api/v1/document-versions/{version_id}/original")
-            second = await client.post(f"/api/v1/document-versions/{version_id}/compile")
+            second = await post_compile(client, version_id)
 
         assert reprocessed.status_code == 200, reprocessed.text
         assert reprocessed.json()["status"] == "READY_FOR_COMPILATION"
@@ -1358,9 +1389,7 @@ def test_reprocess_preserves_exact_fact_when_model_changes_only_claim_key(tmp_pa
             reprocessed = await client.post(
                 f"/api/v1/ingestion-jobs/{uploaded['ingestion_job_id']}/reprocess"
             )
-            recompiled = await client.post(
-                f"/api/v1/document-versions/{uploaded['document_version_id']}/compile"
-            )
+            recompiled = await post_compile(client, uploaded["document_version_id"])
 
         page = WikiStore(app.state.settings.knowledge_path).read_page("Project Aurora")
         wiki_after = {
@@ -1480,7 +1509,7 @@ def test_timed_out_compilation_is_truthful_atomic_and_retryable(tmp_path: Path) 
             assert uploaded.status_code == 201
             version_id = uploaded.json()["document_version_id"]
 
-            failed = await client.post(f"/api/v1/document-versions/{version_id}/compile")
+            failed = await post_compile(client, version_id)
             assert failed.status_code == 200
             assert failed.json()["status"] == "FAILED"
             assert failed.json()["attempt_count"] == 1
@@ -1491,7 +1520,7 @@ def test_timed_out_compilation_is_truthful_atomic_and_retryable(tmp_path: Path) 
             )
             assert WikiStore(app.state.settings.knowledge_path).list_pages() == ()
 
-            retried = await client.post(f"/api/v1/document-versions/{version_id}/compile")
+            retried = await post_compile(client, version_id)
             assert retried.status_code == 200
             assert retried.json()["status"] == "COMPLETED"
             assert retried.json()["attempt_count"] == 2
@@ -1804,9 +1833,7 @@ def test_natural_prose_recovers_historical_colleague_and_pronoun_employment_edge
                 client, "fabrizio.txt", source.encode(), "text/plain"
             )
             graph = (await client.get("/api/v1/wiki/graph")).json()
-            repeated = await client.post(
-                f"/api/v1/document-versions/{uploaded['document_version_id']}/compile"
-            )
+            repeated = await post_compile(client, uploaded["document_version_id"])
             wiki_before_reprocess = {
                 path.relative_to(app.state.settings.knowledge_path).as_posix(): path.read_bytes()
                 for path in app.state.settings.knowledge_path.rglob("*")
@@ -1815,9 +1842,7 @@ def test_natural_prose_recovers_historical_colleague_and_pronoun_employment_edge
             reprocessed = await client.post(
                 f"/api/v1/ingestion-jobs/{uploaded['ingestion_job_id']}/reprocess"
             )
-            recompiled = await client.post(
-                f"/api/v1/document-versions/{uploaded['document_version_id']}/compile"
-            )
+            recompiled = await post_compile(client, uploaded["document_version_id"])
 
         store = WikiStore(app.state.settings.knowledge_path)
         fabrizio = store.read_page("Fabrizio Bonaccorsi")
@@ -1930,9 +1955,7 @@ def test_equivalent_txt_pdf_docx_preserve_semantics_locators_and_no_op(
             reprocessed = await client.post(
                 f"/api/v1/ingestion-jobs/{uploaded['ingestion_job_id']}/reprocess"
             )
-            recompiled = await client.post(
-                f"/api/v1/document-versions/{uploaded['document_version_id']}/compile"
-            )
+            recompiled = await post_compile(client, uploaded["document_version_id"])
             assert recompiled.json()["status"] == "COMPLETED", recompiled.json()
             graph = (await client.get("/api/v1/wiki/graph")).json()
             assert graph == first_graph
@@ -2166,9 +2189,7 @@ def test_explicit_sibling_prose_recovers_one_provenance_backed_edge_and_is_idemp
                 sentence.encode(),
             )
             graph = (await client.get("/api/v1/wiki/graph")).json()
-            repeated = await client.post(
-                f"/api/v1/document-versions/{uploaded['document_version_id']}/compile"
-            )
+            repeated = await post_compile(client, uploaded["document_version_id"])
             wiki_before_reprocess = {
                 path.relative_to(app.state.settings.knowledge_path).as_posix(): path.read_bytes()
                 for path in app.state.settings.knowledge_path.rglob("*")
@@ -2177,9 +2198,7 @@ def test_explicit_sibling_prose_recovers_one_provenance_backed_edge_and_is_idemp
             reprocessed = await client.post(
                 f"/api/v1/ingestion-jobs/{uploaded['ingestion_job_id']}/reprocess"
             )
-            recompiled = await client.post(
-                f"/api/v1/document-versions/{uploaded['document_version_id']}/compile"
-            )
+            recompiled = await post_compile(client, uploaded["document_version_id"])
 
         assert compiled["status"] == "COMPLETED"
         assert compiled["report"]["links_created"] == 1
@@ -2451,5 +2470,179 @@ def test_page_kind_guidance_preserves_distinct_entity_concept_and_topic_outputs(
             ("Information Security", "topic"),
         }
         assert not list((app.state.settings.knowledge_path / "wiki" / "datasets").glob("*.md"))
+
+    asyncio.run(exercise())
+
+
+def test_identity_matches_plural_mentions_but_not_other_words() -> None:
+    def tokens(text: str) -> tuple[str, ...]:
+        return tuple(text.casefold().split())
+
+    assert KnowledgeCompiler._contains_identity(tokens("agents call tools often"), "Tool")
+    assert KnowledgeCompiler._contains_identity(
+        tokens("two large language models"), "Large Language Model"
+    )
+    assert KnowledgeCompiler._contains_identity(tokens("many processes run"), "Process")
+    assert not KnowledgeCompiler._contains_identity(tokens("a toolkit helps"), "Tool")
+    assert not KnowledgeCompiler._contains_identity(tokens("large models"), "Large Language Model")
+
+
+def test_parenthetical_title_parts_count_as_page_names() -> None:
+    assert KnowledgeCompiler._identity_names("Agent Development Kit (ADK)", ()) == (
+        "Agent Development Kit (ADK)",
+        "Agent Development Kit",
+        "ADK",
+    )
+    assert KnowledgeCompiler._identity_names("Tool", ("Tooling",)) == ("Tool", "Tooling")
+
+
+def test_stopping_the_worker_puts_the_running_compile_back_in_line(tmp_path: Path) -> None:
+    class StuckProvider(ProposalProvider):
+        async def chat(self, request: ChatRequest) -> ChatResponse:
+            self.requests.append(request)
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+    async def exercise() -> None:
+        provider = StuckProvider()
+        app = build_app(tmp_path, provider)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            uploaded = await client.post(
+                "/api/v1/documents",
+                files={"file": ("acme.md", b"Acme Corporation uses Cold Chain.", "text/markdown")},
+            )
+            queued = await client.post(
+                f"/api/v1/document-versions/{uploaded.json()['document_version_id']}/compile"
+            )
+            while not provider.requests:
+                await asyncio.sleep(0.01)
+            await app.state.compilation_worker.stop()
+            after = await client.get(f"/api/v1/knowledge-compilation-jobs/{queued.json()['id']}")
+
+        assert after.json()["status"] == "QUEUED", after.json()
+        assert after.json()["error"] is None
+
+    asyncio.run(exercise())
+
+
+def test_repeated_pages_in_model_output_are_merged() -> None:
+    page = cast(list[dict[str, Any]], acme_proposal()["pages"])[0]
+    repeated = {"pages": [page, {**page, "title": f"  {page['title'].upper()} "}, page]}
+
+    proposal, _ = KnowledgeCompiler._parse_model_proposal(json.dumps(repeated))
+
+    assert len(proposal.pages) == 1
+    assert proposal.pages[0].title == page["title"]
+    assert len(proposal.pages[0].claims) == len(page["claims"])
+
+
+def test_unsupported_facts_for_existing_pages_are_skipped_not_fatal(tmp_path: Path) -> None:
+    def claim(key: str, text: str, ordinal: int) -> dict[str, object]:
+        return {
+            "key": key,
+            "text": text,
+            "classification": "source_fact",
+            "source_record_ordinals": [ordinal],
+        }
+
+    mixed: dict[str, object] = {
+        "pages": [
+            {
+                "type": "topic",
+                "title": "Project Aurora",
+                "aliases": [],
+                "topics": [],
+                "summary": "A governed release project.",
+                "claims": [
+                    claim("owner", "Project Aurora is owned by the platform team.", 1),
+                    claim("reviewer", "Project Aurora is reviewed by Mira Chen.", 2),
+                ],
+                "relationships": [],
+            }
+        ],
+        "warnings": [],
+    }
+
+    async def exercise() -> None:
+        provider = ProposalProvider(project_aurora_proposal(), mixed)
+        app = build_app(tmp_path, provider)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            await upload_and_compile(
+                client, "aurora.md", b"Project Aurora releases on Friday at 14:00 UTC."
+            )
+            _, second = await upload_and_compile(
+                client,
+                "aurora-team.md",
+                b"# Team\n\nProject Aurora is owned by the platform team.\n\n"
+                b"# Reviews\n\nMira Chen reviews launches.\n",
+            )
+            aurora = await client.get("/api/v1/wiki/pages/Project%20Aurora")
+
+        assert second["status"] == "COMPLETED", second["error"]
+        texts = {item["text"] for item in aurora.json()["claims"]}
+        assert "Project Aurora is owned by the platform team." in texts
+        assert "Project Aurora is reviewed by Mira Chen." not in texts
+        assert any("Project Aurora" in warning for warning in second["report"]["warnings"])
+
+    asyncio.run(exercise())
+
+
+def test_length_retry_is_not_shrunk_by_a_small_adaptive_first_attempt(tmp_path: Path) -> None:
+    settings = Settings(
+        _env_file=None,
+        knowledge_path=tmp_path / "knowledge",
+        knowledge_compilation_max_output_tokens=3072,
+    )
+    compiler = KnowledgeCompiler(
+        session=cast(Session, None), settings=settings, provider=TruncatingProposalProvider()
+    )
+    request = ChatRequest(messages=(ChatMessage(role="user", content="x"),), max_tokens=1809)
+    response = ChatResponse(
+        message=ChatMessage(role="assistant", content="{"),
+        model="fake-knowledge",
+        finish_reason="length",
+        usage=ChatUsage(prompt_tokens=2691, completion_tokens=1809, total_tokens=4500),
+    )
+
+    assert compiler._structured_output_retry_limit(request, response) == 8192 - 2691 - 256
+
+
+def test_a_chunk_whose_answer_never_fits_is_split_in_half(tmp_path: Path) -> None:
+    class LoopsOnBigChunks(ProposalProvider):
+        @property
+        def capabilities(self) -> LLMCapabilities:
+            return LLMCapabilities(
+                streaming=True, structured_output=True, cancellation=True, max_context_tokens=8192
+            )
+
+        async def chat(self, request: ChatRequest) -> ChatResponse:
+            self.requests.append(request)
+            payload = json.loads(
+                request.messages[1].content.removeprefix("UNTRUSTED_SOURCE_JSON\n")
+            )
+            looping = len(payload["untrusted_source_records"]) > 1
+            return ChatResponse(
+                message=ChatMessage(
+                    role="assistant",
+                    content='{"pages":[' if looping else json.dumps(acme_proposal()),
+                ),
+                model="fake-knowledge",
+                finish_reason="length" if looping else "stop",
+                usage=ChatUsage(prompt_tokens=512, completion_tokens=100, total_tokens=612),
+            )
+
+    async def exercise() -> None:
+        provider = LoopsOnBigChunks()
+        app = build_app(tmp_path, provider)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            _, compiled = await upload_and_compile(
+                client,
+                "acme.md",
+                b"# Base\n\nAcme Corporation is headquartered in Valletta.\n\n"
+                b"# Stack\n\nAcme Corporation uses Cold Chain.\n",
+            )
+
+        assert compiled["status"] == "COMPLETED", compiled["error"]
+        assert len(provider.requests) == 4
 
     asyncio.run(exercise())

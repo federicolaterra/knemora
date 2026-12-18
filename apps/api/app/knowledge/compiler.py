@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 import math
@@ -113,6 +114,8 @@ ADAPTIVE_OUTPUT_FIXED_HEADROOM = 128
 ADAPTIVE_OUTPUT_RATIO = 1.5
 CONSERVATIVE_TOKEN_CHARACTER_RATIO = 3
 WORD_TOKEN = re.compile(r"\w+", re.UNICODE)
+MINIMUM_SPLIT_CHARACTERS = 1_000
+PARENTHETICAL_NAME = re.compile(r"^\s*(.+?)\s*\(\s*([^()]+?)\s*\)\s*$")
 SENTENCE_BOUNDARY = re.compile(r"(?<=[.!?])\s+|\n+")
 UNSAFE_RELATION_LANGUAGE = re.compile(
     r"\b(?:if|whether|would|could|might|perhaps|possibly|hypothetical|rumou?red|"
@@ -244,18 +247,16 @@ class KnowledgeCompiler:
         self.provider = provider
         self.store = store or WikiStore(settings.knowledge_path)
 
-    async def compile(
+    def enqueue(
         self, *, owner_id: uuid.UUID, document_version_id: uuid.UUID
     ) -> KnowledgeCompilationJob:
-        metrics = _CompilationMetrics()
-        source = self._load_source(owner_id, document_version_id)
-        document, version, records = source
+        _, version, _ = self._load_source(owner_id, document_version_id)
         job = self.session.scalar(
             select(KnowledgeCompilationJob).where(
                 KnowledgeCompilationJob.document_version_id == version.id
             )
         )
-        if job is not None and job.status == CompilationStatus.COMPLETED:
+        if job is not None and job.status != CompilationStatus.FAILED:
             return job
         if job is None:
             job = KnowledgeCompilationJob(
@@ -281,7 +282,17 @@ class KnowledgeCompiler:
             if self._proposal_error_requires_reanalysis(previous_error):
                 job.proposal = None
                 job.last_completed_stage = None
-        self._timed_commit(metrics)
+        self.session.commit()
+        return job
+
+    async def compile(
+        self, *, owner_id: uuid.UUID, document_version_id: uuid.UUID
+    ) -> KnowledgeCompilationJob:
+        metrics = _CompilationMetrics()
+        job = self.enqueue(owner_id=owner_id, document_version_id=document_version_id)
+        if job.status == CompilationStatus.COMPLETED:
+            return job
+        document, version, records = self._load_source(owner_id, document_version_id)
         started = time.monotonic()
 
         try:
@@ -588,7 +599,12 @@ class KnowledgeCompiler:
         batch_started = time.monotonic()
         batches = self._record_batches(records)
         metrics.batch_preparation_ms += (time.monotonic() - batch_started) * 1000
-        for batch_index, batch in enumerate(batches, start=1):
+        pending = list(batches)
+        batch_index = 0
+        while pending:
+            batch = pending.pop(0)
+            batch_index += 1
+            batch_count = batch_index + len(pending)
             payload_started = time.monotonic()
             source_character_count = sum(len(content) for _, content in batch)
             payload = {
@@ -630,7 +646,7 @@ class KnowledgeCompiler:
                     "knemora_fields": {
                         "document_version_id": str(version.id),
                         "batch": batch_index,
-                        "batch_count": len(batches),
+                        "batch_count": batch_count,
                         "source_record_count": len(batch),
                         "source_character_count": source_character_count,
                         "max_tokens": request.max_tokens,
@@ -664,7 +680,7 @@ class KnowledgeCompiler:
                             "knemora_fields": {
                                 "document_version_id": str(version.id),
                                 "batch": batch_index,
-                                "batch_count": len(batches),
+                                "batch_count": batch_count,
                                 "retry_cause": "length",
                                 "previous_max_tokens": request.max_tokens,
                                 "retry_max_tokens": retry_limit,
@@ -688,9 +704,25 @@ class KnowledgeCompiler:
                         )
                     )
             if response.finish_reason == "length":
-                raise InvalidKnowledgeProposalError(
-                    "Local model output exceeded the structured knowledge proposal token budget."
+                halves = self._split_batch(batch)
+                if halves is None:
+                    raise InvalidKnowledgeProposalError(
+                        "Local model output exceeded the structured knowledge proposal "
+                        "token budget."
+                    )
+                logger.info(
+                    "knowledge_compilation_batch_split",
+                    extra={
+                        "knemora_fields": {
+                            "document_version_id": str(version.id),
+                            "batch": batch_index,
+                            "source_character_count": source_character_count,
+                        }
+                    },
                 )
+                pending[:0] = halves
+                batch_index -= 1
+                continue
             try:
                 validation_started = time.monotonic()
                 proposal, proposal_contract_version = self._parse_model_proposal(
@@ -702,17 +734,19 @@ class KnowledgeCompiler:
                 ) from exc
 
             try:
-                normalized = self._normalize_batch_ordinals(proposal, batch)
-                self._validate_existing_page_grounding(
-                    normalized,
+                normalized = self._validate_existing_page_grounding(
+                    self._normalize_batch_ordinals(proposal, batch),
                     batch=batch,
                     existing_pages=existing_pages,
                 )
                 proposals.append(
-                    self._apply_relationship_safelist(
-                        normalized,
-                        batch=batch,
-                        existing_pages=existing_pages,
+                    await asyncio.to_thread(
+                        functools.partial(
+                            self._apply_relationship_safelist,
+                            normalized,
+                            batch=batch,
+                            existing_pages=existing_pages,
+                        )
                     )
                 )
                 metrics.validation_grounding_relationship_ms += (
@@ -734,7 +768,7 @@ class KnowledgeCompiler:
             batch_metrics.append(
                 CompilationBatchMetrics(
                     batch=batch_index,
-                    batch_count=len(batches),
+                    batch_count=batch_count,
                     source_record_count=len(batch),
                     source_character_count=source_character_count,
                     payload_character_count=len(payload_json),
@@ -820,7 +854,29 @@ class KnowledgeCompiler:
 
     @staticmethod
     def _parse_model_proposal(content: str) -> tuple[KnowledgeProposal, int]:
-        return KnowledgeProposal.model_validate_json(content), 1
+        payload = json.loads(content)
+        if isinstance(payload, dict) and isinstance(payload.get("pages"), list):
+            payload["pages"] = KnowledgeCompiler._merge_repeated_pages(payload["pages"])
+        return KnowledgeProposal.model_validate(payload), 1
+
+    @staticmethod
+    def _merge_repeated_pages(pages: list[object]) -> list[object]:
+        merged: dict[str, dict[str, Any]] = {}
+        result: list[object] = []
+        for page in pages:
+            if not isinstance(page, dict) or not isinstance(page.get("title"), str):
+                result.append(page)
+                continue
+            key = normalize_name(page["title"])
+            if key not in merged:
+                merged[key] = dict(page)
+                result.append(merged[key])
+                continue
+            for field in ("aliases", "topics", "claims", "relationships"):
+                combined = [*merged[key].get(field, []), *page.get(field, [])]
+                unique = {json.dumps(item, sort_keys=True): item for item in combined}
+                merged[key][field] = list(unique.values())
+        return result
 
     @staticmethod
     def _proposal_error_requires_reanalysis(error: str | None) -> bool:
@@ -842,19 +898,20 @@ class KnowledgeCompiler:
         *,
         batch: tuple[tuple[SourceRecord, str], ...],
         existing_pages: Sequence[WikiPage],
-    ) -> None:
-        """Reject model attempts to attach a new source to unrelated existing pages."""
+    ) -> KnowledgeProposal:
+        """Drop facts that attach a new source to existing pages it never names."""
 
         existing_by_name = {
             normalize_name(name): page
             for page in existing_pages
             for name in (page.title, *page.aliases)
         }
-        ungrounded: set[str] = set()
         records_by_ordinal = {record.ordinal: (record, content) for record, content in batch}
         all_identity_names = tuple((page.title, *page.aliases) for page in existing_pages) + tuple(
             (page.title, *page.aliases) for page in proposal.pages
         )
+        kept_pages: list[PageProposal] = []
+        trimmed_titles: set[str] = set()
         for candidate in proposal.pages:
             existing = next(
                 (
@@ -865,31 +922,55 @@ class KnowledgeCompiler:
                 None,
             )
             if existing is None:
+                kept_pages.append(candidate)
                 continue
-            referenced_ordinals = {
-                ordinal for claim in candidate.claims for ordinal in claim.source_record_ordinals
-            } | {
-                ordinal
-                for relationship in candidate.relationships
-                for ordinal in relationship.source_record_ordinals
-            }
-            if not referenced_ordinals or any(
-                not KnowledgeCompiler._record_grounded_by_identity(
-                    ordinal=ordinal,
-                    identity_names=(existing.title, *existing.aliases),
-                    all_identity_names=all_identity_names,
-                    batch=batch,
-                    records_by_ordinal=records_by_ordinal,
+            identity_names = KnowledgeCompiler._identity_names(existing.title, existing.aliases)
+
+            def grounded(
+                ordinals: tuple[int, ...], names: tuple[str, ...] = identity_names
+            ) -> bool:
+                return bool(ordinals) and all(
+                    KnowledgeCompiler._record_grounded_by_identity(
+                        ordinal=ordinal,
+                        identity_names=names,
+                        all_identity_names=all_identity_names,
+                        batch=batch,
+                        records_by_ordinal=records_by_ordinal,
+                    )
+                    for ordinal in ordinals
                 )
-                for ordinal in referenced_ordinals
-            ):
-                ungrounded.add(existing.title)
-        if ungrounded:
-            titles = ", ".join(sorted(ungrounded, key=normalize_name))
+
+            claims = tuple(
+                claim for claim in candidate.claims if grounded(claim.source_record_ordinals)
+            )
+            relationships = tuple(
+                relationship
+                for relationship in candidate.relationships
+                if grounded(relationship.source_record_ordinals)
+            )
+            if claims != candidate.claims or relationships != candidate.relationships:
+                trimmed_titles.add(existing.title)
+            if claims:
+                kept_pages.append(
+                    candidate.model_copy(update={"claims": claims, "relationships": relationships})
+                )
+        if not trimmed_titles:
+            return proposal
+        titles = ", ".join(sorted(trimmed_titles, key=normalize_name))
+        if not kept_pages:
             raise InvalidKnowledgeProposalError(
                 "Knowledge proposal attempted to update existing pages not named in source "
                 f"records: {titles}."
             )
+        return proposal.model_copy(
+            update={
+                "pages": tuple(kept_pages),
+                "warnings": (
+                    *proposal.warnings,
+                    f"Skipped facts whose source records do not name existing pages: {titles}.",
+                ),
+            }
+        )
 
     @classmethod
     def _record_grounded_by_identity(
@@ -959,13 +1040,22 @@ class KnowledgeCompiler:
         return False
 
     @staticmethod
+    def _identity_names(title: str, aliases: Sequence[str]) -> tuple[str, ...]:
+        match = PARENTHETICAL_NAME.match(title)
+        parts = (match.group(1), match.group(2)) if match else ()
+        return tuple(dict.fromkeys((title, *parts, *aliases)))
+
+    @staticmethod
     def _contains_identity(source_tokens: tuple[str, ...], identity: str) -> bool:
         identity_tokens = tuple(WORD_TOKEN.findall(normalize_name(identity)))
         if not identity_tokens or len(identity_tokens) > len(source_tokens):
             return False
         width = len(identity_tokens)
+        *head, last = identity_tokens
+        endings = (last, f"{last}s", f"{last}es")
         return any(
-            source_tokens[index : index + width] == identity_tokens
+            source_tokens[index : index + width - 1] == tuple(head)
+            and source_tokens[index + width - 1] in endings
             for index in range(len(source_tokens) - width + 1)
         )
 
@@ -1369,6 +1459,7 @@ class KnowledgeCompiler:
         return tuple(sorted(mentioned))
 
     @staticmethod
+    @functools.lru_cache(maxsize=100_000)
     def _contains_named_text(content: str, name: str) -> bool:
         return bool(
             re.search(
@@ -1650,7 +1741,9 @@ class KnowledgeCompiler:
         )
 
     def _structured_output_retry_limit(self, request: ChatRequest, response: ChatResponse) -> int:
-        retry_limit = request.max_tokens * 2
+        retry_limit = (
+            max(request.max_tokens, self.settings.knowledge_compilation_max_output_tokens) * 2
+        )
         context_tokens = self.provider.capabilities.max_context_tokens
         prompt_tokens = response.usage.prompt_tokens
         if context_tokens is None:
@@ -1717,6 +1810,19 @@ class KnowledgeCompiler:
         if current:
             batches.append(current)
         return tuple(tuple(batch) for batch in batches)
+
+    @staticmethod
+    def _split_batch(
+        batch: tuple[tuple[SourceRecord, str], ...],
+    ) -> list[tuple[tuple[SourceRecord, str], ...]] | None:
+        if len(batch) > 1:
+            middle = len(batch) // 2
+            return [batch[:middle], batch[middle:]]
+        record, content = batch[0]
+        if len(content) < MINIMUM_SPLIT_CHARACTERS:
+            return None
+        middle = len(content) // 2
+        return [((record, content[:middle]),), ((record, content[middle:]),)]
 
     @staticmethod
     def _merge_proposals(proposals: Sequence[KnowledgeProposal]) -> KnowledgeProposal:
