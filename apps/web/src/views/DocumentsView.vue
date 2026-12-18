@@ -41,6 +41,7 @@ const deletionDismissalKey = "knemora.documents.dismissed-deletions";
 const dismissedDeletionIds = ref(loadDismissedDeletionIds());
 let searchTimer: ReturnType<typeof setTimeout> | undefined;
 let deletionTimer: ReturnType<typeof setTimeout> | undefined;
+let compileTimer: ReturnType<typeof setTimeout> | undefined;
 
 const visibleDeletions = computed(() =>
   deletions.value
@@ -103,6 +104,16 @@ async function loadPage(targetPage = page.value) {
     page.value = result.page;
     total.value = result.total;
     totalPages.value = result.total_pages;
+    clearTimeout(compileTimer);
+    if (
+      documents.value.some(
+        (item) =>
+          item.compilation_status &&
+          !["COMPLETED", "FAILED"].includes(item.compilation_status),
+      )
+    ) {
+      compileTimer = setTimeout(() => void loadPage(), 3000);
+    }
     await loadDeletions();
   } catch (reason) {
     error.value =
@@ -123,6 +134,7 @@ watch(
 onBeforeUnmount(() => {
   clearTimeout(searchTimer);
   clearTimeout(deletionTimer);
+  clearTimeout(compileTimer);
 });
 
 async function refreshDocuments() {

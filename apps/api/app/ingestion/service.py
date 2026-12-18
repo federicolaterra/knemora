@@ -425,6 +425,7 @@ class IngestionService:
         if compilation is None:
             return
         compilation.status = "QUEUED"
+        compilation.attempt_count += 1
         compilation.compilation_version = self.settings.knowledge_compilation_version
         compilation.last_completed_stage = None
         compilation.proposal = None

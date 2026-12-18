@@ -7,6 +7,7 @@ import { api } from "../api/client";
 const emit = defineEmits<{ complete: [] }>();
 const input = ref<HTMLInputElement>();
 const dragging = ref(false);
+const uploading = ref(false);
 const queue = ref<
   Array<{
     file: File;
@@ -30,6 +31,8 @@ function addFiles(files: FileList | File[]) {
 }
 
 async function uploadAll() {
+  if (uploading.value) return;
+  uploading.value = true;
   for (const item of queue.value.filter((entry) => entry.state === "queued")) {
     item.state = "uploading";
     try {
@@ -41,6 +44,7 @@ async function uploadAll() {
       item.error = error instanceof Error ? error.message : "Upload failed";
     }
   }
+  uploading.value = false;
   emit("complete");
 }
 
@@ -115,6 +119,7 @@ function drop(event: DragEvent) {
       v-if="queue.some((item) => item.state === 'queued')"
       type="button"
       class="button button-primary inline-flex [gap:8px] items-center justify-center [min-height:38px] [padding:0_15px] [border:1px_solid_transparent] rounded-action text-label font-bold no-underline [transition:0.16s_ease] text-white bg-brand [box-shadow:0_2px_7px_rgb(51_209_51_/_18%)] hover:text-white hover:bg-brand hover:[opacity:0.82] hover:[transform:translateY(-1px)] justify-self-end [margin-top:10px]"
+      :disabled="uploading"
       @click="uploadAll"
     >
       Upload &amp; build knowledge

@@ -1,6 +1,8 @@
 """Deterministic test doubles; no real model is required."""
 
+import asyncio
 from collections.abc import AsyncIterator
+from typing import Any
 
 from app.llm import (
     ChatChunk,
@@ -44,3 +46,15 @@ class FakeLLMProvider:
         for delta in ("<think>private ", "scratchpad</think>Hello ", "from fake."):
             yield ChatChunk(delta=delta, model="fake-local")
         yield ChatChunk(delta="", done=True, model="fake-local", finish_reason="stop")
+
+
+async def post_compile(client: Any, version_id: object) -> Any:
+    response = await client.post(f"/api/v1/document-versions/{version_id}/compile")
+    if response.status_code != 200:
+        return response
+    for _ in range(500):
+        if response.json()["status"] in ("COMPLETED", "FAILED"):
+            return response
+        await asyncio.sleep(0.01)
+        response = await client.get(f"/api/v1/knowledge-compilation-jobs/{response.json()['id']}")
+    raise AssertionError(f"Compilation job never finished: {response.json()}")

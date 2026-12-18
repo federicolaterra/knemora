@@ -14,6 +14,7 @@ from app.db.models import DocumentVersion, SourceRecord
 from app.knowledge.graph import WikiGraphService
 from app.knowledge.store import WikiStore
 from app.knowledge.types import ClaimStatus, PageSummary
+from tests.fakes import post_compile
 from tests.test_knowledge import ProposalProvider, build_app
 
 
@@ -82,7 +83,7 @@ async def upload_version(
 
 
 async def compile_version(client: AsyncClient, version_id: str) -> dict[str, Any]:
-    response = await client.post(f"/api/v1/document-versions/{version_id}/compile")
+    response = await post_compile(client, version_id)
     assert response.status_code == 200, response.text
     return cast(dict[str, Any], response.json())
 

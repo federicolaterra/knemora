@@ -49,6 +49,7 @@ from app.knowledge.errors import (
     WikiValidationError,
 )
 from app.knowledge.routes import create_knowledge_router
+from app.knowledge.worker import CompilationWorker
 from app.llm import LLMProvider, LocalLlamaCppProvider
 from app.llm.errors import (
     LLMContextOverflowError,
@@ -305,6 +306,9 @@ def create_app(
     source_deletion_worker = SourceDeletionWorker(
         session_factory=session_factory, settings=app_settings
     )
+    compilation_worker = CompilationWorker(
+        session_factory=session_factory, settings=app_settings, provider=llm_provider
+    )
     repository = Path(__file__).resolve().parents[3]
     updates = update_service or UpdateService(
         AppPaths(repository=repository, data=configured_data_path().resolve())
@@ -322,10 +326,12 @@ def create_app(
         if migrated:
             logger.info("readable_source_filename_migration_completed", extra={"count": migrated})
         source_deletion_worker.start()
+        compilation_worker.wake()
         logger.info("api_started")
         try:
             yield
         finally:
+            await compilation_worker.stop()
             source_deletion_worker.stop()
             database_engine.dispose()
             logger.info("api_stopped")
@@ -343,6 +349,7 @@ def create_app(
     application.state.session_factory = session_factory
     application.state.llm_provider = llm_provider
     application.state.source_deletion_worker = source_deletion_worker
+    application.state.compilation_worker = compilation_worker
     application.state.update_service = updates
     application.state.update_checks_on_login = owns_engine
     application.add_middleware(MaintenanceModeMiddleware, marker=updates.maintenance_path)

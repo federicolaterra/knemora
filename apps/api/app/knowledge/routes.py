@@ -82,14 +82,12 @@ def create_knowledge_router(settings: Settings) -> APIRouter:
         session: Annotated[Session, Depends(get_session)],
     ) -> CompilationJobResponse:
         ensure_workspace_writable(settings)
-        compiler = KnowledgeCompiler(
+        job = KnowledgeCompiler(
             session=session,
             settings=settings,
             provider=request.app.state.llm_provider,
-        )
-        job = await compiler.compile(
-            owner_id=principal.user_id, document_version_id=document_version_id
-        )
+        ).enqueue(owner_id=principal.user_id, document_version_id=document_version_id)
+        request.app.state.compilation_worker.wake()
         return _job_response(job)
 
     @router.get(
